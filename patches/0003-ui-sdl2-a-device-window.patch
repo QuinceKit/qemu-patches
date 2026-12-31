@@ -1,0 +1,375 @@
+Subject: [PATCH 3/5] ui/sdl2: QUINCE_WINDOW, a window that is a phone
+
+With QUINCE_WINDOW=TITLE in the environment the window has that title and one size, the largest of the guest's
+proportions the desktop has room for; the mouse is never captured when the guest's pointer is absolute, as a touch
+screen's is; and with Ctrl held the mouse is two fingers, the second opposite to the first, drawn over the picture. The
+second finger is the pointer's "side" button: the guest's driver has to know it.
+Without the variable nothing changes.
+
+License: that of the files it changes (ui/sdl2*.c: MIT).
+---
+ include/ui/sdl2.h |   5 ++++
+ ui/sdl2-2d.c      | 108 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ ui/sdl2.c         |  96 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 3 files changed, 195 insertions(+), 14 deletions(-)
+
+diff --git a/include/ui/sdl2.h b/include/ui/sdl2.h
+index 9daf5ec..43e8845 100644
+--- a/include/ui/sdl2.h
++++ b/include/ui/sdl2.h
+@@ -42,6 +42,10 @@ struct sdl2_console {
+     int updates;
+     int idle_counter;
+     int ignore_hotkeys;
++    /* two fingers: Ctrl is held in a QUINCE_WINDOW (sdl2_pinch()) */
++    bool pinch, pinch_pressed, overlay_dirty;
++    int pointer_x, pointer_y; /* in the surface's pixels; -1: not known */
++    SDL_Texture *finger, *middle;
+     bool gui_keysym;
+     SDL_GLContext winctx;
+     QKbdState *kbd;
+@@ -70,6 +74,7 @@ void sdl2_2d_switch(DisplayChangeListener *dcl,
+                     DisplaySurface *new_surface);
+ void sdl2_2d_refresh(DisplayChangeListener *dcl);
+ void sdl2_2d_redraw(struct sdl2_console *scon);
++void sdl2_2d_present(struct sdl2_console *scon);
+ bool sdl2_2d_check_format(DisplayChangeListener *dcl,
+                           pixman_format_code_t format);
+ 
+diff --git a/ui/sdl2-2d.c b/ui/sdl2-2d.c
+index 68a3aff..df3e3ea 100644
+--- a/ui/sdl2-2d.c
++++ b/ui/sdl2-2d.c
+@@ -28,6 +28,100 @@
+ #include "ui/input.h"
+ #include "ui/sdl2.h"
+ 
++#define DISC 128
++
++/* a round spot, half transparent, with a light ring at its edge */
++static SDL_Texture *sdl2_disc(SDL_Renderer *renderer, uint32_t fill)
++{
++    g_autofree uint32_t *pixels = g_new0(uint32_t, DISC * DISC);
++    const double edge = DISC / 2 - 2, ring = 6;
++    SDL_Texture *t;
++
++    for (int y = 0; y < DISC; y++) {
++        for (int x = 0; x < DISC; x++) {
++            double r = hypot(x + 0.5 - DISC / 2, y + 0.5 - DISC / 2);
++            double inside = CLAMP(edge - r + 0.5, 0, 1);
++            double light = CLAMP(r - (edge - ring) + 0.5, 0, 1);
++            uint32_t alpha = inside * ((fill >> 24) * (1 - light) + 230 * light);
++            uint32_t colour = 0;
++
++            for (int shift = 0; shift < 24; shift += 8) {
++                uint32_t c = (fill >> shift & 255) * (1 - light) + 255 * light;
++
++                colour |= c << shift;
++            }
++            pixels[y * DISC + x] = alpha << 24 | colour;
++        }
++    }
++    t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                          SDL_TEXTUREACCESS_STATIC, DISC, DISC);
++    if (t) {
++        SDL_UpdateTexture(t, NULL, pixels, DISC * sizeof(uint32_t));
++        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
++        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
++    }
++    return t;
++}
++
++/* (cut at the picture's edges here: not every renderer does so) */
++static void sdl2_spot(struct sdl2_console *scon, SDL_Texture *t,
++                      int x, int y, int size)
++{
++    SDL_Rect all = { 0, 0, surface_width(scon->surface),
++                     surface_height(scon->surface) };
++    SDL_Rect whole = { x - size / 2, y - size / 2, size, size }, to, from;
++
++    if (!t || !SDL_IntersectRect(&whole, &all, &to)) {
++        return;
++    }
++    from.x = (to.x - whole.x) * DISC / size;
++    from.y = (to.y - whole.y) * DISC / size;
++    from.w = MAX(1, to.w * DISC / size);
++    from.h = MAX(1, to.h * DISC / size);
++    SDL_RenderCopy(scon->real_renderer, t, &from, &to);
++}
++
++/* the two fingers of a pinch, over the picture: it stays to be seen */
++static void sdl2_2d_fingers(struct sdl2_console *scon)
++{
++    int w = surface_width(scon->surface), h = surface_height(scon->surface);
++    int x = scon->pointer_x, y = scon->pointer_y;
++    int size = MIN(w, h) / 9;
++
++    if (!scon->finger) {
++        scon->finger = sdl2_disc(scon->real_renderer, 0x70009688);
++        scon->middle = sdl2_disc(scon->real_renderer, 0xb0009688);
++    }
++    SDL_SetRenderDrawBlendMode(scon->real_renderer, SDL_BLENDMODE_BLEND);
++    SDL_SetRenderDrawColor(scon->real_renderer, 0, 150, 136, 200);
++    for (int i = -1; i <= 1; i++) {
++        SDL_RenderDrawLine(scon->real_renderer, x + i, y, w - 1 - x + i,
++                           h - 1 - y);
++    }
++    SDL_SetRenderDrawColor(scon->real_renderer, 0, 0, 0, 255);
++    if (scon->pinch_pressed) {
++        size = size * 5 / 6;
++    }
++    sdl2_spot(scon, scon->finger, x, y, size);
++    sdl2_spot(scon, scon->finger, w - 1 - x, h - 1 - y, size);
++    sdl2_spot(scon, scon->middle, w / 2, h / 2, size / 3);
++}
++
++/* the picture as it was given last, and what goes over it */
++void sdl2_2d_present(struct sdl2_console *scon)
++{
++    if (!scon->texture) {
++        return;
++    }
++    SDL_RenderClear(scon->real_renderer);
++    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
++    if (scon->pinch && scon->pointer_x >= 0) {
++        sdl2_2d_fingers(scon);
++    }
++    SDL_RenderPresent(scon->real_renderer);
++    scon->overlay_dirty = false;
++}
++
+ void sdl2_2d_update(DisplayChangeListener *dcl,
+                     int x, int y, int w, int h)
+ {
+@@ -51,9 +145,7 @@ void sdl2_2d_update(DisplayChangeListener *dcl,
+     SDL_UpdateTexture(scon->texture, &rect,
+                       surface_data(surf) + surface_data_offset,
+                       surface_stride(surf));
+-    SDL_RenderClear(scon->real_renderer);
+-    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
+-    SDL_RenderPresent(scon->real_renderer);
++    sdl2_2d_present(scon);
+ }
+ 
+ void sdl2_2d_switch(DisplayChangeListener *dcl,
+@@ -72,6 +164,7 @@ void sdl2_2d_switch(DisplayChangeListener *dcl,
+         scon->texture = NULL;
+     }
+ 
++    scon->pointer_x = -1;
+     if (surface_is_placeholder(new_surface) && qemu_console_get_index(dcl->con)) {
+         sdl2_window_destroy(scon);
+         return;
+@@ -82,7 +175,14 @@ void sdl2_2d_switch(DisplayChangeListener *dcl,
+     } else if (old_surface &&
+                ((surface_width(old_surface)  != surface_width(new_surface)) ||
+                 (surface_height(old_surface) != surface_height(new_surface)))) {
+-        sdl2_window_resize(scon);
++        if (getenv("QUINCE_WINDOW") &&
++            !(SDL_GetWindowFlags(scon->real_window) & SDL_WINDOW_FULLSCREEN)) {
++            /* not every desktop lets a window of a fixed size change it */
++            sdl2_window_destroy(scon);
++            sdl2_window_create(scon);
++        } else {
++            sdl2_window_resize(scon);
++        }
+     }
+ 
+     SDL_RenderSetLogicalSize(scon->real_renderer,
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index ef452a4..073f0d6 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -80,9 +80,11 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
+     return NULL;
+ }
+ 
++static void sdl2_window_size(struct sdl2_console *scon, int *w, int *h);
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+-    int flags = 0;
++    int flags = 0, w, h;
+ 
+     if (!scon->surface) {
+         return;
+@@ -91,7 +93,7 @@ void sdl2_window_create(struct sdl2_console *scon)
+ 
+     if (gui_fullscreen) {
+         flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+-    } else {
++    } else if (!getenv("QUINCE_WINDOW")) {
+         flags |= SDL_WINDOW_RESIZABLE;
+     }
+     if (scon->hidden) {
+@@ -103,11 +105,9 @@ void sdl2_window_create(struct sdl2_console *scon)
+     }
+ #endif
+ 
++    sdl2_window_size(scon, &w, &h);
+     scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
+-                                         SDL_WINDOWPOS_UNDEFINED,
+-                                         surface_width(scon->surface),
+-                                         surface_height(scon->surface),
+-                                         flags);
++                                         SDL_WINDOWPOS_UNDEFINED, w, h, flags);
+     if (scon->opengl) {
+         const char *driver = "opengl";
+ 
+@@ -145,6 +145,9 @@ void sdl2_window_destroy(struct sdl2_console *scon)
+         scon->winctx = NULL;
+     }
+     if (scon->real_renderer) {
++        /* (its textures go with it) */
++        scon->finger = scon->middle = NULL;
++        scon->pinch = false;
+         SDL_DestroyRenderer(scon->real_renderer);
+         scon->real_renderer = NULL;
+     }
+@@ -152,15 +155,39 @@ void sdl2_window_destroy(struct sdl2_console *scon)
+     scon->real_window = NULL;
+ }
+ 
++/*
++ * QUINCE_WINDOW=TITLE: a window with that title and of one size, the largest
++ * of the guest's proportions that the desktop has room for.
++ */
++static void sdl2_window_size(struct sdl2_console *scon, int *w, int *h)
++{
++    SDL_Rect room;
++    int display = scon->real_window ?
++        SDL_GetWindowDisplayIndex(scon->real_window) : 0;
++
++    *w = surface_width(scon->surface);
++    *h = surface_height(scon->surface);
++    if (getenv("QUINCE_WINDOW") &&
++        SDL_GetDisplayUsableBounds(MAX(display, 0), &room) == 0) {
++        double scale = MIN(0.9 * room.w / *w, 0.9 * room.h / *h);
++
++        if (scale < 1) {
++            *w = MAX(1, (int)(*w * scale + 0.5));
++            *h = MAX(1, (int)(*h * scale + 0.5));
++        }
++    }
++}
++
+ void sdl2_window_resize(struct sdl2_console *scon)
+ {
++    int w, h;
++
+     if (!scon->real_window) {
+         return;
+     }
+ 
+-    SDL_SetWindowSize(scon->real_window,
+-                      surface_width(scon->surface),
+-                      surface_height(scon->surface));
++    sdl2_window_size(scon, &w, &h);
++    SDL_SetWindowSize(scon->real_window, w, h);
+ }
+ 
+ static void sdl2_redraw(struct sdl2_console *scon)
+@@ -200,7 +227,10 @@ static void sdl_update_caption(struct sdl2_console *scon)
+         }
+     }
+ 
+-    if (qemu_name) {
++    if (getenv("QUINCE_WINDOW")) {
++        snprintf(win_title, sizeof(win_title), "%s%s",
++                 getenv("QUINCE_WINDOW"), status);
++    } else if (qemu_name) {
+         snprintf(win_title, sizeof(win_title), "QEMU (%s-%d)%s", qemu_name,
+                  scon->idx, status);
+         snprintf(icon_title, sizeof(icon_title), "QEMU (%s)", qemu_name);
+@@ -255,6 +285,10 @@ static void sdl_grab_start(struct sdl2_console *scon)
+     if (!con || !qemu_console_is_graphic(con)) {
+         return;
+     }
++    /* A touch screen: the pointer goes in and out of the window as it likes */
++    if (getenv("QUINCE_WINDOW") && qemu_input_is_absolute(con)) {
++        return;
++    }
+     /*
+      * If the application is not active, do not try to enter grab state. This
+      * prevents 'SDL_WM_GrabInput(SDL_GRAB_ON)' from blocking all the
+@@ -324,6 +358,17 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
+     };
+     static uint32_t prev_state;
+ 
++    if (getenv("QUINCE_WINDOW")) {
++        /* the guest's driver takes this button for a second finger */
++        state &= ~SDL_BUTTON(SDL_BUTTON_X1);
++        if (scon->pinch) {
++            state |= SDL_BUTTON(SDL_BUTTON_X1);
++        }
++        scon->overlay_dirty |= scon->pinch;
++        scon->pinch_pressed = state & SDL_BUTTON(SDL_BUTTON_LEFT);
++        scon->pointer_x = x;
++        scon->pointer_y = y;
++    }
+     if (prev_state != state) {
+         qemu_input_update_buttons(scon->dcl.con, bmap, prev_state, state);
+         prev_state = state;
+@@ -349,6 +394,24 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
+     qemu_input_event_sync();
+ }
+ 
++/*
++ * With Ctrl held in a QUINCE_WINDOW the mouse is two fingers, the second as far
++ * from the middle of the screen as the first and on the other side of it.
++ */
++static void sdl2_pinch(struct sdl2_console *scon, bool on)
++{
++    if (!scon || !getenv("QUINCE_WINDOW") || scon->opengl || on == scon->pinch ||
++        !scon->surface || !qemu_input_is_absolute(scon->dcl.con)) {
++        return;
++    }
++    scon->pinch = on;
++    scon->overlay_dirty = true;
++    if (scon->pointer_x >= 0) {
++        sdl_send_mouse_event(scon, 0, 0, scon->pointer_x, scon->pointer_y,
++                             SDL_GetMouseState(NULL, NULL));
++    }
++}
++
+ static void toggle_full_screen(struct sdl2_console *scon)
+ {
+     gui_fullscreen = !gui_fullscreen;
+@@ -647,6 +710,7 @@ static void handle_windowevent(SDL_Event *ev)
+         scon->ignore_hotkeys = get_mod_state();
+         break;
+     case SDL_WINDOWEVENT_FOCUS_LOST:
++        sdl2_pinch(scon, false);
+         if (gui_grab && !gui_fullscreen) {
+             sdl_grab_end(scon);
+         }
+@@ -696,10 +760,16 @@ void sdl2_poll_events(struct sdl2_console *scon)
+         case SDL_KEYDOWN:
+             idle = 0;
+             handle_keydown(ev);
++            sdl2_pinch(get_scon_from_window(ev->key.windowID),
++                             (ev->key.keysym.mod & KMOD_CTRL) &&
++                             !(ev->key.keysym.mod & (KMOD_ALT | KMOD_GUI)));
+             break;
+         case SDL_KEYUP:
+             idle = 0;
+             handle_keyup(ev);
++            sdl2_pinch(get_scon_from_window(ev->key.windowID),
++                             (ev->key.keysym.mod & KMOD_CTRL) &&
++                             !(ev->key.keysym.mod & (KMOD_ALT | KMOD_GUI)));
+             break;
+         case SDL_TEXTINPUT:
+             idle = 0;
+@@ -735,6 +805,12 @@ void sdl2_poll_events(struct sdl2_console *scon)
+         }
+     }
+ 
++    for (int i = 0; i < sdl2_num_outputs; i++) {
++        if (sdl2_console[i].overlay_dirty && !sdl2_console[i].opengl) {
++            sdl2_2d_present(&sdl2_console[i]);
++        }
++    }
++
+     if (idle) {
+         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
+             scon->idle_counter++;

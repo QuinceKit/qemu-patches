@@ -1,0 +1,886 @@
+Subject: [PATCH 5/5] accel/tcg, target/arm: a jump cache that outlives TLB flushes, and jumps that skip the lookup
+
+The cache of translated blocks is larger and is kept when the TLB is flushed or the address space changes: an entry is
+used again once its pc is known to map to the same code. Branches to other pages are linked behind a check of the TLB,
+branches to a register look their block up in the generated code, and the counter is read without a lock.
+QUINCE_JUMPS=0 in the environment leaves the two kinds of branches as QEMU has them.
+
+After vphone-linux's QEMU (https://github.com/YahiaAngelo/qemu-vphone, GPLv3 with its authors' own parts under AGPLv3), rewritten for QEMU 11.2.0:
+  4cfcc563b96e Yahia (YahiaAngelo): accel/tcg: keep the jump cache across TLB flushes and make it larger, and later ones
+  faba4d9fc993 Yahia (YahiaAngelo): target/arm: chain direct branches across pages through a TLB-checked link
+  645c8da84093 Yahia (YahiaAngelo): target/arm: look an indirect branch's TB up inline
+
+License: that project's terms, see LICENSE.md.
+---
+ accel/tcg/cpu-exec.c             |  73 ++++++++++++++++++------
+ accel/tcg/cputlb.c               |  37 +++++++++----
+ accel/tcg/tb-hash.h              |  13 +++--
+ accel/tcg/tb-jmp-cache.h         |  89 ++++++++++++++++++++++++++++--
+ accel/tcg/tb-maint.c             |  12 +++-
+ accel/tcg/translate-all.c        |  48 ++++++++++++++++
+ include/exec/cputlb.h            |  13 +++++
+ include/exec/tb-flush.h          |   6 ++
+ include/exec/translation-block.h |   8 +++
+ include/tcg/tcg-op-common.h      |   3 +
+ target/arm/cpregs.h              |   3 +
+ target/arm/helper.c              |  23 +++++++-
+ target/arm/tcg/op_helper.c       |   2 +-
+ target/arm/tcg/translate-a64.c   | 177 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ tcg/tcg-op.c                     |   6 ++
+ 15 files changed, 466 insertions(+), 47 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 4497701..217e3ba 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -227,44 +227,70 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+  *
+  * Returns: an existing translation block or NULL.
+  */
+-static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
++/* (@s by pointer: copying what was just stored field by field is slow.) */
++static inline TranslationBlock *tb_lookup_ptr(CPUState *cpu,
++                                              const TCGTBCPUState *s,
++                                              const void **tc_ptr)
+ {
+     TranslationBlock *tb;
+     CPUJumpCache *jc;
+     uint32_t hash;
+ 
+     /* we should never be trying to look up an INVALID tb */
+-    tcg_debug_assert(!(s.cflags & CF_INVALID));
++    tcg_debug_assert(!(s->cflags & CF_INVALID));
+ 
+-    hash = tb_jmp_cache_hash_func(s.pc);
++    hash = tb_jmp_cache_hash_func(s->pc);
+     jc = cpu->tb_jmp_cache;
++    tb_jmp_cache_check_inval(cpu, jc);
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+     if (likely(tb &&
+-               jc->array[hash].pc == s.pc &&
+-               tb->cs_base == s.cs_base &&
+-               tb->flags == s.flags &&
+-               tb_cflags(tb) == s.cflags)) {
+-        goto hit;
++               jc->array[hash].pc == s->pc &&
++               jc->array[hash].cs_base == s->cs_base &&
++               jc->array[hash].flags == s->flags &&
++               jc->array[hash].cflags == s->cflags)) {
++        if (likely(tb_jmp_cache_current(jc, hash))) {
++            *tc_ptr = jc->array[hash].tc_ptr;
++            return tb;
++        }
++#ifndef CONFIG_USER_ONLY
++        /*
++         * From before a flush: still right if the pc maps to the code the TB
++         * was made from. (A TB over two pages goes the long way.)
++         */
++        if (tb_page_addr1(tb) == -1 &&
++            !(tb_cflags(tb) & CF_INVALID) &&
++            tb_page_addr0(tb) == get_page_addr_code(cpu_env(cpu), s->pc)) {
++            tb_jmp_cache_renew(jc, hash);
++            goto hit;
++        }
++#endif
+     }
+ 
+-    tb = tb_htable_lookup(cpu, s);
++    tb = tb_htable_lookup(cpu, *s);
+     if (tb == NULL) {
+         return NULL;
+     }
+ 
+-    jc->array[hash].pc = s.pc;
+-    qatomic_set(&jc->array[hash].tb, tb);
++    tb_jmp_cache_fill(jc, hash, s->pc, tb);
+ 
+ hit:
+     /*
+      * As long as tb is not NULL, the contents are consistent.  Therefore,
+      * the virtual PC has to match for non-CF_PCREL translations.
+      */
+-    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
++    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s->pc);
++    *tc_ptr = tb->tc.ptr;
+     return tb;
+ }
+ 
++static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
++{
++    const void *tc_ptr;
++
++    return tb_lookup_ptr(cpu, &s, &tc_ptr);
++}
++
+ static void log_cpu_exec(vaddr pc, CPUState *cpu,
+                          const TranslationBlock *tb)
+ {
+@@ -395,7 +421,9 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+         cpu_loop_exit(cpu);
+     }
+ 
+-    tb = tb_lookup(cpu, s);
++    const void *tc_ptr;
++
++    tb = tb_lookup_ptr(cpu, &s, &tc_ptr);
+     if (tb == NULL) {
+         return tcg_code_gen_epilogue;
+     }
+@@ -404,7 +432,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+         log_cpu_exec(s.pc, cpu, tb);
+     }
+ 
+-    return tb->tc.ptr;
++    return tc_ptr;
+ }
+ 
+ /* Return the current PC from CPU, which may be cached in TB. */
+@@ -619,7 +647,7 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
+ }
+ 
+ static inline void tb_add_jump(TranslationBlock *tb, int n,
+-                               TranslationBlock *tb_next)
++                               TranslationBlock *tb_next, uintptr_t host)
+ {
+     uintptr_t old;
+ 
+@@ -638,6 +666,9 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+         goto out_unlock_next;
+     }
+ 
++    /* before the jump: a CPU that sees the patched jump sees this too */
++    qatomic_store_release(&tb->jmp_host[n], host);
++
+     /* patch the native jump address */
+     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
+ 
+@@ -986,8 +1017,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                  */
+                 h = tb_jmp_cache_hash_func(s.pc);
+                 jc = cpu->tb_jmp_cache;
+-                jc->array[h].pc = s.pc;
+-                qatomic_set(&jc->array[h].tb, tb);
++                tb_jmp_cache_fill(jc, h, s.pc, tb);
+             }
+ 
+ #ifndef CONFIG_USER_ONLY
+@@ -1003,7 +1033,12 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ #endif
+             /* See if we can patch the calling TB. */
+             if (last_tb) {
+-                tb_add_jump(last_tb, tb_exit, tb);
++                void *host = NULL;
++
++#ifndef CONFIG_USER_ONLY
++                get_page_addr_code_hostp(cpu_env(cpu), s.pc, &host);
++#endif
++                tb_add_jump(last_tb, tb_exit, tb, (uintptr_t)host);
+             }
+ 
+             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
+@@ -1083,6 +1118,8 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     tcg_update_cflags(cpu);
+ 
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
++    /* generation 0 is never current */
++    cpu->tb_jmp_cache->gen = cpu->tb_jmp_cache->last_gen = 1;
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index b6df326..ebc2864 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -135,8 +135,11 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     }
+ 
+     i0 = tb_jmp_cache_hash_page(page_addr);
+-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+-        qatomic_set(&jc->array[i0 + i].tb, NULL);
++    /* a new generation of the page's bucket (tb-jmp-cache.h) */
++    if (unlikely(++jc->bgen[i0 >> TB_JMP_BUCKET_SHIFT] == 0)) {
++        for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
++            qatomic_set(&jc->array[i0 + i].tb, NULL);
++        }
+     }
+ }
+ 
+@@ -347,9 +350,9 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+     }
+ }
+ 
+-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
++/* @asid >= 0: the flush only switches the address space to that ASID. */
++static void tlb_flush_mmuidx_work(CPUState *cpu, MMUIdxMap asked, int64_t asid)
+ {
+-    MMUIdxMap asked = data.host_int;
+     MMUIdxMap all_dirty, work, to_clean;
+     int64_t now = get_clock_realtime();
+ 
+@@ -369,7 +372,11 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ 
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+-    tcg_flush_jmp_cache(cpu);
++    if (asid >= 0) {
++        tcg_switch_jmp_cache(cpu, asid);
++    } else {
++        tcg_stale_jmp_cache(cpu);
++    }
+ 
+     if (to_clean == ALL_MMUIDX_BITS) {
+         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
+@@ -385,6 +392,16 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+     }
+ }
+ 
++static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
++{
++    tlb_flush_mmuidx_work(cpu, data.host_int, -1);
++}
++
++void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid)
++{
++    tlb_flush_mmuidx_work(cpu, ALL_MMUIDX_BITS, asid);
++}
++
+ void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
+ {
+     assert_cpu_is_self_or_stopped(cpu);
+@@ -729,7 +746,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+      * overlap the flushed page, which includes the previous.
+      */
+     if (flush_all) {
+-        tcg_flush_jmp_cache(cpu);
++        tcg_stale_jmp_cache(cpu);
+     } else {
+         tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+         tb_jmp_cache_clear_page(cpu, addr);
+@@ -911,11 +928,11 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+     /*
+-     * If the length is larger than the jump cache size, then it will take
+-     * longer to clear each entry individually than it will to clear it all.
++     * If the range has a page for each bucket of the jump cache, put the
++     * whole of it in doubt at once.
+      */
+-    if (flush_all || d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+-        tcg_flush_jmp_cache(cpu);
++    if (flush_all || d.len >= (TARGET_PAGE_SIZE * TB_JMP_BUCKETS)) {
++        tcg_stale_jmp_cache(cpu);
+         return;
+     }
+ 
+diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
+index f7b159f..76e4785 100644
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -30,8 +30,11 @@
+ 
+ /* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
+    addresses on the same page.  The top bits are the same.  This allows
+-   TLB invalidation to quickly clear a subset of the hash table.  */
+-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
++   TLB invalidation to quickly clear a subset of the hash table: the bucket
++   of tb-jmp-cache.h.  Within a page the index is the instruction's, not the
++   byte's: A64's are 4 bytes long.  */
++#define TB_JMP_PAGE_BITS TB_JMP_BUCKET_SHIFT
++#define TB_JMP_INSN_SHIFT 2
+ #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
+ #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
+ #define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
+@@ -45,10 +48,8 @@ static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
+ 
+ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ {
+-    vaddr tmp;
+-    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++    return tb_jmp_cache_hash_page(pc) |
++           ((pc >> TB_JMP_INSN_SHIFT) & TB_JMP_ADDR_MASK);
+ }
+ 
+ #else
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e..4014ca5 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -11,23 +11,100 @@
+ 
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
++#include "exec/tb-flush.h"
++#include "exec/translation-block.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++#define TB_JMP_CACHE_BITS 17
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+ /*
+- * Invalidated in parallel; all accesses to 'tb' must be atomic.
+- * A valid entry is read/written by a single CPU, therefore there is
+- * no need for qatomic_rcu_read() and pc is always consistent with a
+- * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
+- * CF_PCREL, but it's used always for simplicity.
++ * A page's entries all lie in one bucket of 2^TB_JMP_BUCKET_SHIFT entries
++ * (tb-hash.h).
++ */
++#define TB_JMP_BUCKET_SHIFT 8
++#define TB_JMP_BUCKETS (TB_JMP_CACHE_SIZE >> TB_JMP_BUCKET_SHIFT)
++
++#define TB_JMP_ASID_SLOTS 256
++
++/*
++ * 'tb' is cleared by other CPUs; all accesses to it must be atomic. The rest
++ * of an entry is written by its own CPU only, before 'tb'. An entry holds
++ * copies of the TB's keys and of its code pointer, so that a hit reads one
++ * cache line.
++ *
++ * TLB flushes do not empty the cache (after vphone-linux, 4cfcc563b9 to
++ * f6b3bc9d8e). An entry is current while its generation and its bucket's are
++ * those of the cache; any other is used again only after tb_lookup() has
++ * checked that its pc still maps to the code the TB was made from.
++ *  - A flush starts a new epoch, and with it a new generation.
++ *  - A flush of a page starts a new generation of the page's bucket.
++ *  - A switch of the ASID alone changes no mapping: 'asid_gen' has the
++ *    generation of each address space in this epoch, and switching back to
++ *    one makes its entries current again.
++ *  - Invalidating a CF_PCREL TB, which may be in any entry, counts up
++ *    'inval'; each CPU starts a new epoch at its next lookup.
++ * Generation 0 is never current.
+  */
+ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
++    uint32_t gen;
++    uint32_t last_gen;          /* the last generation handed out */
++    uint32_t epoch;
++    uint32_t asid;
++    uint32_t inval;             /* counted by any CPU, atomic */
++    uint32_t inval_seen;
++    struct {
++        uint32_t key;           /* ASID + 1; 0: empty */
++        uint32_t epoch;
++        uint32_t gen;
++    } asid_gen[TB_JMP_ASID_SLOTS];
++    uint32_t bgen[TB_JMP_BUCKETS];
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
++        uint64_t cs_base;
++        const void *tc_ptr;
++        uint32_t flags;
++        uint32_t cflags;
++        uint32_t gen;
++        uint32_t bgen;
+     } array[TB_JMP_CACHE_SIZE];
+ } CPUJumpCache;
+ 
++static inline bool tb_jmp_cache_current(const CPUJumpCache *jc, uint32_t h)
++{
++    return jc->array[h].gen == jc->gen &&
++           jc->array[h].bgen == jc->bgen[h >> TB_JMP_BUCKET_SHIFT];
++}
++
++static inline void tb_jmp_cache_renew(CPUJumpCache *jc, uint32_t h)
++{
++    jc->array[h].gen = jc->gen;
++    jc->array[h].bgen = jc->bgen[h >> TB_JMP_BUCKET_SHIFT];
++}
++
++static inline void tb_jmp_cache_fill(CPUJumpCache *jc, uint32_t h, vaddr pc,
++                                     TranslationBlock *tb)
++{
++    jc->array[h].pc = pc;
++    jc->array[h].cs_base = tb->cs_base;
++    jc->array[h].tc_ptr = tb->tc.ptr;
++    jc->array[h].flags = tb->flags;
++    jc->array[h].cflags = qatomic_read(&tb->cflags);
++    tb_jmp_cache_renew(jc, h);
++    qatomic_set(&jc->array[h].tb, tb);
++}
++
++/* Act on invalidations by other CPUs since the last lookup. */
++static inline void tb_jmp_cache_check_inval(CPUState *cpu, CPUJumpCache *jc)
++{
++    uint32_t n = qatomic_read(&jc->inval);
++
++    if (unlikely(n != jc->inval_seen)) {
++        smp_rmb();              /* pairs with tb_jmp_cache_inval_tb() */
++        jc->inval_seen = n;
++        tcg_stale_jmp_cache(cpu);
++    }
++}
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 4313864..9eeade1 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -897,9 +897,17 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+     CPUState *cpu;
+ 
+     if (tb_cflags(tb) & CF_PCREL) {
+-        /* A TB may be at any virtual address */
++        /*
++         * A TB may be at any virtual address: each CPU puts its cache in
++         * doubt at its next lookup (tb-jmp-cache.h). CF_INVALID is set first.
++         */
++        smp_wmb();
+         CPU_FOREACH(cpu) {
+-            tcg_flush_jmp_cache(cpu);
++            CPUJumpCache *jc = cpu->tb_jmp_cache;
++
++            if (jc) {
++                qatomic_inc(&jc->inval);
++            }
+         }
+     } else {
+         uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 2918aa8..198b178 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -485,6 +485,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     tb->jmp_list_next[1] = (uintptr_t)NULL;
+     tb->jmp_dest[0] = (uintptr_t)NULL;
+     tb->jmp_dest[1] = (uintptr_t)NULL;
++    tb->jmp_host[0] = 0;
++    tb->jmp_host[1] = 0;
+ 
+     /* init original jump addresses which have been set during tcg_gen_code() */
+     if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
+@@ -637,3 +639,49 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+         qatomic_set(&jc->array[i].tb, NULL);
+     }
+ }
++
++/* Start a generation that no entry of @cpu's jump cache has. */
++static void tcg_new_jmp_gen(CPUState *cpu, CPUJumpCache *jc)
++{
++    unsigned i = jc->asid % TB_JMP_ASID_SLOTS;
++
++    if (unlikely(++jc->last_gen == 0)) {
++        /* wrapped: an old entry could pass for current */
++        tcg_flush_jmp_cache(cpu);
++        memset(jc->asid_gen, 0, sizeof(jc->asid_gen));
++        jc->last_gen = 1;
++    }
++    jc->gen = jc->last_gen;
++    jc->asid_gen[i].key = jc->asid + 1;
++    jc->asid_gen[i].epoch = jc->epoch;
++    jc->asid_gen[i].gen = jc->gen;
++}
++
++void tcg_stale_jmp_cache(CPUState *cpu)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++
++    if (unlikely(jc == NULL)) {
++        return;
++    }
++    if (unlikely(++jc->epoch == 0)) {
++        memset(jc->asid_gen, 0, sizeof(jc->asid_gen));
++    }
++    tcg_new_jmp_gen(cpu, jc);
++}
++
++void tcg_switch_jmp_cache(CPUState *cpu, uint32_t asid)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    unsigned i = asid % TB_JMP_ASID_SLOTS;
++
++    if (unlikely(jc == NULL)) {
++        return;
++    }
++    jc->asid = asid;
++    if (jc->asid_gen[i].key == asid + 1 && jc->asid_gen[i].epoch == jc->epoch) {
++        jc->gen = jc->asid_gen[i].gen;
++    } else {
++        tcg_new_jmp_gen(cpu, jc);
++    }
++}
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index f7f7020..199ff9c 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -126,6 +126,16 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr);
+  */
+ void tlb_flush(CPUState *cpu);
+ 
++/**
++ * tlb_flush_asid_switch:
++ * @cpu: CPU whose TLB should be flushed (the current one)
++ * @asid: the address space it switches to
++ *
++ * tlb_flush() for a change of the address space alone: the TLB has no ASID
++ * and is flushed, but the jump cache keeps what it filled under @asid.
++ */
++void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid);
++
+ /**
+  * tlb_flush_all_cpus_synced:
+  * @cpu: src CPU of the flush
+@@ -236,6 +246,9 @@ static inline void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
+ static inline void tlb_flush(CPUState *cpu)
+ {
+ }
++static inline void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid)
++{
++}
+ static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)
+ {
+ }
+diff --git a/include/exec/tb-flush.h b/include/exec/tb-flush.h
+index e971d4b..780ffe7 100644
+--- a/include/exec/tb-flush.h
++++ b/include/exec/tb-flush.h
+@@ -35,4 +35,10 @@ void queue_tb_flush(CPUState *cs);
+ 
+ void tcg_flush_jmp_cache(CPUState *cs);
+ 
++/* After a TLB flush on @cs, by @cs: its jump cache's entries are in doubt. */
++void tcg_stale_jmp_cache(CPUState *cs);
++
++/* The same for a flush that only switched the address space to @asid. */
++void tcg_switch_jmp_cache(CPUState *cs, uint32_t asid);
++
+ #endif /* _TB_FLUSH_H_ */
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 5a7a638..de95f8b 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -148,6 +148,14 @@ struct TranslationBlock {
+     uintptr_t jmp_list_head;
+     uintptr_t jmp_list_next[2];
+     uintptr_t jmp_dest[2];
++
++    /*
++     * For a jump to another page: the host address of the destination's
++     * guest code when the jump was linked (0: not linked). The jump is
++     * taken only while the pc still translates to it (after vphone-linux,
++     * faba4d9fc9; gen_goto_tb_checked() in translate-a64.c).
++     */
++    uintptr_t jmp_host[2];
+ };
+ 
+ /* The alignment given to TranslationBlock during allocation. */
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index f80a895..5dd7e64 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -100,6 +100,9 @@ void tcg_gen_goto_tb(unsigned idx);
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
+ 
++/* tcg_gen_goto_ptr() - jump to the code of a TB */
++void tcg_gen_goto_ptr(TCGv_ptr ptr);
++
+ void tcg_gen_plugin_cb(unsigned from);
+ QEMU_ARG_NONNULL
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+diff --git a/target/arm/cpregs.h b/target/arm/cpregs.h
+index ce651a4..6ff7602 100644
+--- a/target/arm/cpregs.h
++++ b/target/arm/cpregs.h
+@@ -1163,6 +1163,9 @@ void modify_arm_cp_regs_with_len(ARMCPRegInfo *regs, size_t regs_len,
+ void arm_cp_write_ignore(CPUARMState *env, const ARMCPRegInfo *ri,
+                          uint64_t value);
+ /* CPReadFn that can be used for read-as-zero behaviour */
++/* whether @ri only reads the system counter (no lock needed) */
++bool arm_cp_is_counter_read(const ARMCPRegInfo *ri);
++
+ uint64_t arm_cp_read_zero(CPUARMState *env, const ARMCPRegInfo *ri);
+ 
+ /* CPReadFn that just reads the value from ri->fieldoffset */
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index c5f8c71..0b9a0c7 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1742,6 +1742,15 @@ static uint64_t gt_virt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
+     return gt_get_countervalue(env) - offset;
+ }
+ 
++/*
++ * The counters are ARM_CP_IO for icount's sake. Reading one takes only this
++ * CPU's state and the virtual clock, which has readers without a lock.
++ */
++bool arm_cp_is_counter_read(const ARMCPRegInfo *ri)
++{
++    return ri->readfn == gt_cnt_read || ri->readfn == gt_virt_cnt_read;
++}
++
+ static void gt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           int timeridx,
+                           uint64_t value)
+@@ -2978,7 +2987,19 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+     if (cpreg_field_type(ri) == MO_64 &&
+         extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
+         ARMCPU *cpu = env_archcpu(env);
+-        tlb_flush(CPU(cpu));
++
++        raw_write(env, ri, value);
++        if (ri->state == ARM_CP_STATE_AA64 && ri->opc1 == 0 && ri->crn == 2 &&
++            ri->crm == 0 && ri->opc2 <= 1) {
++            /* TTBR0_EL1 or TTBR1_EL1: the ASID is in the one TCR_EL1.A1 names */
++            uint64_t ttbr = env->cp15.tcr_el[1] & TTBCR_A1
++                            ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1];
++
++            tlb_flush_asid_switch(CPU(cpu), extract64(ttbr, 48, 16));
++        } else {
++            tlb_flush(CPU(cpu));
++        }
++        return;
+     }
+     raw_write(env, ri, value);
+ }
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index 4e4d62a..7285764 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -1266,7 +1266,7 @@ uint64_t HELPER(get_cp_reg64)(CPUARMState *env, const void *rip)
+     const ARMCPRegInfo *ri = rip;
+     uint64_t res;
+ 
+-    if (ri->type & ARM_CP_IO) {
++    if ((ri->type & ARM_CP_IO) && !arm_cp_is_counter_read(ri)) {
+         bql_lock();
+         res = ri->readfn(env, ri);
+         bql_unlock();
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index d2167d1..d9ba82c 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -29,6 +29,7 @@
+ #include "qemu/log.h"
+ #include "semihosting/semihost.h"
+ #include "cpregs.h"
++#include "../../../accel/tcg/tb-hash.h"
+ 
+ static TCGv_i64 cpu_X[32];
+ static TCGv_i64 cpu_gcspr[4];
+@@ -537,6 +538,169 @@ static inline bool use_goto_tb(DisasContext *s, uint64_t dest)
+     return translator_use_goto_tb(&s->base, dest);
+ }
+ 
++#define CPU_FIELD(F) \
++    ((intptr_t)offsetof(ARMCPU, parent_obj.F) - (intptr_t)offsetof(ARMCPU, env))
++
++/* QUINCE_JUMPS: 0 leaves both out, 1 only links jumps to other pages, 2 only looks up inline */
++static int fast_jumps(void)
++{
++    static int on = -1;
++
++    if (unlikely(on < 0)) {
++        const char *e = getenv("QUINCE_JUMPS");
++        on = e && *e ? atoi(e) : 3;
++    }
++    return on;
++}
++
++/* DIFF |= A ^ B, where B is loaded from BASE + OFFSET: 0 as long as all are equal */
++static void gen_differs(TCGv_i64 diff, TCGv_i64 a, TCGv_ptr base, intptr_t offset,
++                        bool half)
++{
++    TCGv_i64 b = tcg_temp_new_i64();
++
++    if (half) {
++        tcg_gen_ld32u_i64(b, base, offset);
++    } else {
++        tcg_gen_ld_i64(b, base, offset);
++    }
++    tcg_gen_xor_i64(b, b, a);
++    tcg_gen_or_i64(diff, diff, b);
++}
++
++/*
++ * A direct branch to another page. A link to it would outlive a change of that
++ * page's mapping, so QEMU looks the destination up each time. Here (after
++ * vphone-linux, faba4d9fc9) it is linked all the same, and the link is taken
++ * only while the pc, looked up in the CPU's own TLB, still translates to the
++ * host address it did when the link was made. Any other, and any page with a
++ * flag in its TLB entry, is looked up. pc is up to date.
++ */
++static void gen_goto_tb_checked(DisasContext *s, unsigned n)
++{
++    TCGLabel *slow = gen_new_label();
++    TCGLabel *unlinked = gen_new_label();
++    int fi = mmuidx_to_fast_index(arm_to_core_mmu_idx(s->mmu_idx));
++    intptr_t f = offsetof(CPUNegativeOffsetState, tlb.f[fi]) -
++                 (intptr_t)sizeof(CPUNegativeOffsetState);
++    TCGv_i64 want = tcg_temp_new_i64();
++    TCGv_i64 t = tcg_temp_new_i64();
++    TCGv_i64 diff = tcg_temp_new_i64();
++    TCGv_ptr entry = tcg_temp_new_ptr();
++    TCGv_ptr table = tcg_temp_new_ptr();
++
++    tcg_gen_ld_i64(want, tcg_constant_ptr(&s->base.tb->jmp_host[n]), 0);
++    tcg_gen_brcondi_i64(TCG_COND_EQ, want, 0, unlinked);
++
++    tcg_gen_shri_i64(t, cpu_pc, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
++    tcg_gen_ld_i64(diff, tcg_env, f + offsetof(CPUTLBDescFast, mask));
++    tcg_gen_and_i64(t, t, diff);
++    tcg_gen_ld_ptr(table, tcg_env, f + offsetof(CPUTLBDescFast, table));
++    tcg_gen_trunc_i64_ptr(entry, t);
++    tcg_gen_add_ptr(entry, entry, table);
++
++    /* the page, with no flag */
++    tcg_gen_andi_i64(t, cpu_pc, TARGET_PAGE_MASK);
++    tcg_gen_movi_i64(diff, 0);
++    gen_differs(diff, t, entry, offsetof(CPUTLBEntry, addr_code), false);
++    /* its host address */
++    tcg_gen_ld_i64(t, entry, offsetof(CPUTLBEntry, addend));
++    tcg_gen_add_i64(t, t, cpu_pc);
++    tcg_gen_xor_i64(t, t, want);
++    tcg_gen_or_i64(diff, diff, t);
++    /* a breakpoint may be there */
++    tcg_gen_ld_i64(t, tcg_env, CPU_FIELD(breakpoints.tqh_first));
++    tcg_gen_or_i64(diff, diff, t);
++    tcg_gen_brcondi_i64(TCG_COND_NE, diff, 0, slow);
++
++    tcg_gen_goto_tb(n);
++    gen_set_label(unlinked);
++    tcg_gen_exit_tb(s->base.tb, n);
++
++    gen_set_label(slow);
++    tcg_gen_lookup_and_goto_ptr();
++}
++
++/*
++ * A branch to a register: helper_lookup_tb_ptr()'s way to a hit in the jump
++ * cache, in the generated code (the idea is vphone-linux's, 645c8da840). Such a
++ * branch changes nothing a TB is chosen by but the pc, unless there is BTI, so
++ * the destination's flags are this TB's own. Anything unusual takes the helper.
++ */
++static void gen_lookup_and_goto(DisasContext *s)
++{
++    TranslationBlock *tb = s->base.tb;
++    uint32_t cflags = tb_cflags(tb) & ~CF_INVALID;
++    const int page_shift = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
++    TCGLabel *slow;
++    TCGv_i64 h, t, diff;
++    TCGv_ptr jc, e, p, code;
++
++    if (!(fast_jumps() & 2) || sizeof(void *) != 8 || dc_isar_feature(aa64_bti, s) ||
++        !(cflags & CF_PCREL) ||
++        (cflags & (CF_NO_GOTO_PTR | CF_USE_ICOUNT | CF_COUNT_MASK))) {
++        tcg_gen_lookup_and_goto_ptr();
++        return;
++    }
++    slow = gen_new_label();
++    h = tcg_temp_new_i64();
++    t = tcg_temp_new_i64();
++    diff = tcg_temp_new_i64();
++    jc = tcg_temp_new_ptr();
++    e = tcg_temp_new_ptr();
++    p = tcg_temp_new_ptr();
++    code = tcg_temp_new_ptr();
++
++    tcg_gen_ld_ptr(jc, tcg_env, CPU_FIELD(tb_jmp_cache));
++    /* tb_jmp_cache_hash_func(pc) */
++    tcg_gen_shri_i64(t, cpu_pc, page_shift);
++    tcg_gen_xor_i64(t, t, cpu_pc);
++    tcg_gen_shri_i64(t, t, page_shift);
++    tcg_gen_andi_i64(t, t, TB_JMP_PAGE_MASK);
++    tcg_gen_shri_i64(h, cpu_pc, TB_JMP_INSN_SHIFT);
++    tcg_gen_andi_i64(h, h, TB_JMP_ADDR_MASK);
++    tcg_gen_or_i64(h, h, t);
++
++    /* the bucket's generation is the entry's */
++    tcg_gen_shri_i64(t, h, TB_JMP_BUCKET_SHIFT);
++    tcg_gen_shli_i64(t, t, 2);
++    tcg_gen_trunc_i64_ptr(p, t);
++    tcg_gen_add_ptr(p, p, jc);
++    tcg_gen_ld32u_i64(diff, p, offsetof(CPUJumpCache, bgen));
++
++    tcg_gen_muli_i64(h, h, sizeof(((CPUJumpCache *)0)->array[0]));
++    tcg_gen_trunc_i64_ptr(e, h);
++    tcg_gen_add_ptr(e, e, jc);
++#define ENTRY(F) offsetof(CPUJumpCache, array[0].F)
++    tcg_gen_ld32u_i64(t, e, ENTRY(bgen));
++    tcg_gen_xor_i64(diff, diff, t);
++    /* ... and so is the cache's */
++    tcg_gen_ld32u_i64(t, jc, offsetof(CPUJumpCache, gen));
++    gen_differs(diff, t, e, ENTRY(gen), true);
++    /* no other CPU has invalidated anything since */
++    tcg_gen_ld32u_i64(t, jc, offsetof(CPUJumpCache, inval));
++    gen_differs(diff, t, jc, offsetof(CPUJumpCache, inval_seen), true);
++    /* the same key */
++    gen_differs(diff, cpu_pc, e, ENTRY(pc), false);
++    gen_differs(diff, tcg_constant_i64(tb->cs_base), e, ENTRY(cs_base), false);
++    gen_differs(diff, tcg_constant_i64(tb->flags), e, ENTRY(flags), true);
++    gen_differs(diff, tcg_constant_i64(cflags), e, ENTRY(cflags), true);
++    /* no breakpoint anywhere, and the TB is still there */
++    tcg_gen_ld_i64(t, tcg_env, CPU_FIELD(breakpoints.tqh_first));
++    tcg_gen_or_i64(diff, diff, t);
++    tcg_gen_ld_i64(t, e, ENTRY(tb));
++    tcg_gen_setcondi_i64(TCG_COND_EQ, t, t, 0);
++    tcg_gen_or_i64(diff, diff, t);
++    tcg_gen_ld_ptr(code, e, ENTRY(tc_ptr));
++#undef ENTRY
++    tcg_gen_brcondi_i64(TCG_COND_NE, diff, 0, slow);
++
++    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env, CPU_FIELD(neg.can_do_io));
++    tcg_gen_goto_ptr(code);
++    gen_set_label(slow);
++    tcg_gen_lookup_and_goto_ptr();
++}
++
+ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+ {
+     if (use_goto_tb(s, s->pc_curr + diff)) {
+@@ -561,6 +725,10 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+         gen_a64_update_pc(s, diff);
+         if (s->ss_active) {
+             gen_step_complete_exception(s);
++        } else if ((fast_jumps() & 1) && sizeof(void *) == 8 &&
++                   (tb_cflags(s->base.tb) & (CF_PCREL | CF_NO_GOTO_TB | CF_USE_ICOUNT)) == CF_PCREL) {
++            gen_goto_tb_checked(s, tb_slot_idx);
++            s->base.is_jmp = DISAS_NORETURN;
+         } else {
+             tcg_gen_lookup_and_goto_ptr();
+             s->base.is_jmp = DISAS_NORETURN;
+@@ -3236,7 +3404,9 @@ static void handle_sys(DisasContext *s, bool isread,
+         g_assert_not_reached();
+     }
+ 
+-    if (ri->type & ARM_CP_IO) {
++    if ((ri->type & ARM_CP_IO) &&
++        !(isread && arm_cp_is_counter_read(ri) &&
++          !(tb_cflags(s->base.tb) & CF_USE_ICOUNT))) {
+         /* I/O operations must end the TB here (whether read or write) */
+         need_exit_tb = translator_io_start(&s->base);
+     }
+@@ -11280,10 +11450,11 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             break;
+         case DISAS_UPDATE_NOCHAIN:
+             gen_a64_update_pc(dc, 4);
+-            /* fall through */
+-        case DISAS_JUMP:
+             tcg_gen_lookup_and_goto_ptr();
+             break;
++        case DISAS_JUMP:
++            gen_lookup_and_goto(dc);
++            break;
+         case DISAS_NORETURN:
+         case DISAS_SWI:
+             break;
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index fced381..c2bbc9f 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -1838,6 +1838,12 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++void tcg_gen_goto_ptr(TCGv_ptr ptr)
++{
++    plugin_gen_disable_mem_helpers();
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     TCGv_ptr ptr;

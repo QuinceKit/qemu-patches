@@ -1,0 +1,57 @@
+Subject: [PATCH 2/5] ui/sdl2: clicks in the right place in a resized window
+
+Without OpenGL the renderer has a logical size, and SDL gives the mouse's position in it already. It was scaled by the
+window's size as well, so in a window of another size than the guest's screen every click landed elsewhere.
+
+License: that of the files it changes (ui/sdl2.c: MIT).
+---
+ ui/sdl2.c | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index 1c97d23..ef452a4 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -495,6 +495,24 @@ static void handle_textinput(SDL_Event *ev)
+     }
+ }
+ 
++/*
++ * The size the positions of mouse events are given in. Without OpenGL the
++ * renderer has a logical size, the surface's (sdl2_2d_switch()), and SDL gives
++ * positions in it already: scaling them by the window's size as well put every
++ * click of a resized window in the wrong place.
++ */
++static void sdl2_event_size(struct sdl2_console *scon, int *w, int *h)
++{
++#ifdef CONFIG_OPENGL
++    if (scon->opengl) {
++        SDL_GetWindowSize(scon->real_window, w, h);
++        return;
++    }
++#endif
++    *w = surface_width(scon->surface);
++    *h = surface_height(scon->surface);
++}
++
+ static void handle_mousemotion(SDL_Event *ev)
+ {
+     int max_x, max_y;
+@@ -505,7 +523,7 @@ static void handle_mousemotion(SDL_Event *ev)
+         return;
+     }
+ 
+-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
++    sdl2_event_size(scon, &scr_w, &scr_h);
+     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
+         max_x = scr_w - 1;
+         max_y = scr_h - 1;
+@@ -543,7 +561,7 @@ static void handle_mousebutton(SDL_Event *ev)
+     }
+ 
+     bev = &ev->button;
+-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
++    sdl2_event_size(scon, &scr_w, &scr_h);
+     x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
+     y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
+ 

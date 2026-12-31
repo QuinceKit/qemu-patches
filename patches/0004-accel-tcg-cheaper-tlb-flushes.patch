@@ -1,0 +1,409 @@
+Subject: [PATCH 4/5] accel/tcg: larger TLBs, and broadcast flushes that need not stop every CPU
+
+A TLB has at least 1024 entries. With QEMU_TLB_UNSYNCED=2 a broadcast flush waits for the other CPUs' parts instead of
+stopping them all (without it, as QEMU does).
+
+Not ours: put onto QEMU 11.2.0 from vphone-linux's QEMU (https://github.com/YahiaAngelo/qemu-vphone, GPLv3 with its authors' own parts under AGPLv3).
+  4f988d5b87b6 Yahia (YahiaAngelo): accel/tcg: a minimum dynamic TLB size of 1024 entries
+  796ed1b1e5b2 Yahia (YahiaAngelo): the flush modes in it
+  14c9913d2231 YahiaAngelo: cputlb: TLB flush barrier falls back on an exclusive section
+  337104a2d08c YahiaAngelo: cputlb: a TLB flush barrier does not wait for vCPUs that are not running guest code
+  04d4f2b4561f omgelf: cpu-common: avoid empty work_mutex/broadcast storm and defer sync work
+
+License: that project's terms, see LICENSE.md.
+---
+ accel/tcg/cputlb.c     | 224 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ accel/tcg/tlb-bounds.h |   8 ++-
+ cpu-common.c           |  45 ++++++++++++++
+ include/hw/core/cpu.h  |   2 +
+ 4 files changed, 271 insertions(+), 8 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index d79eae5..b6df326 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -333,6 +333,8 @@ void tlb_destroy(CPUState *cpu)
+  * where all queued work will be finished before execution starts
+  * again.
+  */
++static void tlb_flush_queue(CPUState *dst, run_on_cpu_func fn, run_on_cpu_data data);
++
+ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+                              run_on_cpu_data d)
+ {
+@@ -340,7 +342,7 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+ 
+     CPU_FOREACH(cpu) {
+         if (cpu != src) {
+-            async_run_on_cpu(cpu, fn, d);
++            tlb_flush_queue(cpu, fn, d);
+         }
+     }
+ }
+@@ -395,12 +397,218 @@ void tlb_flush(CPUState *cpu)
+     tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
+ }
+ 
++/*
++ * vphone-linux: how a broadcast TLB flush (the ARM TLBI ...IS family) synchronizes, by
++ * QEMU_TLB_UNSYNCED:
++ *   unset or 0  QEMU's: the source CPU's part runs in an exclusive section, which stops every
++ *               vCPU, so no CPU runs past the flush with a stale entry;
++ *   1           every part is ordinary queued work: no stop, but another vCPU may use a stale
++ *               entry for the moment its part waits in its queue;
++ *   2           a barrier: the other parts are queued, the source flushes at once and then waits
++ *               until every other part ran (running its own queued work meanwhile, so two
++ *               flushing CPUs cannot wait on each other), with no global stop. Where a part has
++ *               not run after VPHONE_TLB_BARRIER_US (default 1000), or an exclusive section is
++ *               pending (which the wait would deadlock against), it falls back on mode 0's
++ *               exclusive section, so a CPU never runs guest code past the flush unflushed.
++ * XNU broadcasts TLB invalidations so often that the exclusive sections of mode 0 serialize the
++ * vCPUs.
++ */
++static int tlb_flush_mode(void)
++{
++    static int mode = -1;
++
++    if (mode < 0) {
++        const char *v = getenv("QEMU_TLB_UNSYNCED");
++        mode = v && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
++    }
++    return mode;
++}
++
++/*
++ * vphone-linux: @counted[i] is set while vCPU i's part is counted in @pending. A part queued on a
++ * vCPU that is not running guest code is not waited for (tlb_flush_queue()): such a vCPU runs its
++ * queued work before it runs guest code again. Whoever clears the flag first (the source, or the
++ * part as it runs) takes the part out of @pending.
++ */
++#define TLB_BARRIER_CPUS 64
++typedef struct TLBFlushBarrier {
++    int pending;
++    int refs;
++    uint8_t counted[TLB_BARRIER_CPUS];
++} TLBFlushBarrier;
++
++typedef struct TLBFlushBarrierWork {
++    TLBFlushBarrier *barrier;
++    run_on_cpu_func fn;
++    run_on_cpu_data data;
++} TLBFlushBarrierWork;
++
++static __thread TLBFlushBarrier *tlb_barrier;
++
++static void tlb_barrier_unref(TLBFlushBarrier *b)
++{
++    if (qatomic_fetch_dec(&b->refs) == 1) {
++        g_free(b);
++    }
++}
++
++static void tlb_barrier_work(CPUState *cpu, run_on_cpu_data d)
++{
++    TLBFlushBarrierWork *w = d.host_ptr;
++
++    w->fn(cpu, w->data);
++    if (cpu->cpu_index >= TLB_BARRIER_CPUS ||
++        qatomic_xchg(&w->barrier->counted[cpu->cpu_index], 0)) {
++        qatomic_dec(&w->barrier->pending);
++    }
++    tlb_barrier_unref(w->barrier);
++    g_free(w);
++}
++
++/* Starts a synced flush's barrier, in mode 2. */
++static void tlb_barrier_begin(void)
++{
++    if (tlb_flush_mode() == 2) {
++        tlb_barrier = g_new0(TLBFlushBarrier, 1);
++        tlb_barrier->refs = 1;
++    }
++}
++
++/* Queues @fn on @dst, a part of a synced flush, counted by the barrier where one is open. */
++static void tlb_flush_queue(CPUState *dst, run_on_cpu_func fn, run_on_cpu_data data)
++{
++    TLBFlushBarrier *b = tlb_barrier;
++
++    if (b) {
++        TLBFlushBarrierWork *w = g_new(TLBFlushBarrierWork, 1);
++
++        w->barrier = b;
++        w->fn = fn;
++        w->data = data;
++        qatomic_inc(&b->pending);
++        qatomic_inc(&b->refs);
++        if (dst->cpu_index < TLB_BARRIER_CPUS) {
++            qatomic_set(&b->counted[dst->cpu_index], 1);
++        }
++        async_run_on_cpu(dst, tlb_barrier_work, RUN_ON_CPU_HOST_PTR(w));
++        /*
++         * vphone-linux: a vCPU not running guest code now runs its part before it does again:
++         * queuing set its exit_request, which cpu_exec() checks before its first TB, and only
++         * qemu_process_cpu_events() clears it, just before it runs the queue. This barrier pairs
++         * with cpu_exec_start()'s, so either we see it running or it sees exit_request. Waiting
++         * for such a vCPU only waited for a halted one to wake (7% of backboardd's time at rest).
++         */
++        smp_mb();
++        if (dst->cpu_index < TLB_BARRIER_CPUS && !qatomic_read(&dst->running) &&
++            qatomic_xchg(&b->counted[dst->cpu_index], 0)) {
++            qatomic_dec(&b->pending);
++        }
++    } else {
++        async_run_on_cpu(dst, fn, data);
++    }
++}
++
++/*
++ * diag/tunable for mode 2: the barrier's wait limit (VPHONE_TLB_BARRIER_US, default 1000) and
++ * how its waits ended (VPHONE_TLB_BARRIER_STATS=1: every 10 s on stderr).
++ */
++static uint64_t tbw_done, tbw_timeout, tbw_excl, tbw_work;
++static int64_t tbw_last;
++
++static int64_t tlb_barrier_limit_ns(void)
++{
++    static int64_t ns = -1;
++
++    if (ns < 0) {
++        const char *e = getenv("VPHONE_TLB_BARRIER_US");
++        ns = (e && *e ? strtoll(e, NULL, 0) : 1000) * 1000;
++    }
++    return ns;
++}
++
++static void tlb_barrier_note(uint64_t *what)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("VPHONE_TLB_BARRIER_STATS");
++        on = e && *e == '1';
++    }
++    if (!on) {
++        return;
++    }
++    qatomic_inc(what);
++    int64_t now = get_clock_realtime() / 1000000000;
++    int64_t last = qatomic_read(&tbw_last);
++    if (now >= last + 10 && qatomic_cmpxchg(&tbw_last, last, now) == last) {
++        fprintf(stderr, "barrierstat done=%" PRIu64 " timeout=%" PRIu64 " exclusive=%" PRIu64
++                " exclusive_work=%" PRIu64 "\n", qatomic_read(&tbw_done),
++                qatomic_read(&tbw_timeout), qatomic_read(&tbw_excl), qatomic_read(&tbw_work));
++    }
++}
++
++/* The exclusive section a barrier falls back on: it does nothing but stop every vCPU. */
++static void tlb_barrier_fallback(CPUState *cpu, run_on_cpu_data d)
++{
++}
++
++/* Runs the source CPU's part of a synced flush, the flush's last step. */
++static void tlb_flush_on_src(CPUState *src_cpu, run_on_cpu_func fn,
++                             run_on_cpu_data data)
++{
++    TLBFlushBarrier *b = tlb_barrier;
++    int64_t deadline;
++
++    switch (tlb_flush_mode()) {
++    case 1:
++        async_run_on_cpu(src_cpu, fn, data);
++        return;
++    case 2:
++        tlb_barrier = NULL;
++        fn(src_cpu, data);
++        if (!b) {
++            return;
++        }
++        deadline = get_clock() + tlb_barrier_limit_ns();
++        while (qatomic_read(&b->pending) > 0) {
++            if (cpu_exclusive_pending()) {
++                tlb_barrier_note(&tbw_excl);
++                break;
++            }
++            if (get_clock() > deadline) {
++                tlb_barrier_note(&tbw_timeout);
++                break;
++            }
++            if (!process_queued_cpu_work_nonexclusive(src_cpu)) {
++                tlb_barrier_note(&tbw_work);
++                break;
++            }
++            cpu_relax();
++        }
++        if (qatomic_read(&b->pending) <= 0) {
++            tlb_barrier_note(&tbw_done);
++        } else {
++            /*
++             * A part has not run yet: fall back on mode 0's synchronization, an exclusive
++             * section, which stops every vCPU; one whose part waits runs it before it runs
++             * guest code again (its queued work comes first).
++             */
++            async_safe_run_on_cpu(src_cpu, tlb_barrier_fallback, RUN_ON_CPU_NULL);
++        }
++        tlb_barrier_unref(b);
++        return;
++    default:
++        async_safe_run_on_cpu(src_cpu, fn, data);
++    }
++}
++
+ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+ {
+     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
+ 
++    tlb_barrier_begin();
+     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+-    async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
++    tlb_flush_on_src(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+ }
+ 
+ void tlb_flush_all_cpus_synced(CPUState *src_cpu)
+@@ -593,6 +801,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+ {
+     /* This should already be page aligned */
+     addr &= TARGET_PAGE_MASK;
++    tlb_barrier_begin();
+ 
+     /*
+      * Allocate memory to hold addr+idxmap only when needed.
+@@ -601,7 +810,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     if (idxmap < TARGET_PAGE_SIZE) {
+         flush_all_helper(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+                          RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+-        async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_1,
++        tlb_flush_on_src(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+                               RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+     } else {
+         CPUState *dst_cpu;
+@@ -613,7 +822,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                 d = g_new(TLBFlushPageByMMUIdxData, 1);
+                 d->addr = addr;
+                 d->idxmap = idxmap;
+-                async_run_on_cpu(dst_cpu, tlb_flush_page_by_mmuidx_async_2,
++                tlb_flush_queue(dst_cpu, tlb_flush_page_by_mmuidx_async_2,
+                                  RUN_ON_CPU_HOST_PTR(d));
+             }
+         }
+@@ -621,7 +830,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+         d = g_new(TLBFlushPageByMMUIdxData, 1);
+         d->addr = addr;
+         d->idxmap = idxmap;
+-        async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_2,
++        tlb_flush_on_src(src_cpu, tlb_flush_page_by_mmuidx_async_2,
+                               RUN_ON_CPU_HOST_PTR(d));
+     }
+ }
+@@ -789,6 +998,7 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+         return;
+     }
+ 
++    tlb_barrier_begin();
+     /* This should already be page aligned */
+     d.addr = addr & TARGET_PAGE_MASK;
+     d.len = len;
+@@ -799,13 +1009,13 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     CPU_FOREACH(dst_cpu) {
+         if (dst_cpu != src_cpu) {
+             p = g_memdup(&d, sizeof(d));
+-            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
++            tlb_flush_queue(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+                              RUN_ON_CPU_HOST_PTR(p));
+         }
+     }
+ 
+     p = g_memdup(&d, sizeof(d));
+-    async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
++    tlb_flush_on_src(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+                           RUN_ON_CPU_HOST_PTR(p));
+ }
+ 
+diff --git a/accel/tcg/tlb-bounds.h b/accel/tcg/tlb-bounds.h
+index f83d9ac..7d5c3a9 100644
+--- a/accel/tcg/tlb-bounds.h
++++ b/accel/tcg/tlb-bounds.h
+@@ -6,7 +6,13 @@
+ #ifndef ACCEL_TCG_TLB_BOUNDS_H
+ #define ACCEL_TCG_TLB_BOUNDS_H
+ 
+-#define CPU_TLB_DYN_MIN_BITS 6
++/*
++ * vphone-linux: 10, not 6. An iOS guest flushes its TLBs constantly, and a
++ * TLB shrunk to 64 entries refilled by table walks: at 1024 entries QEMU's
++ * share of vCPU time while paging fell from 44.6% to 43.0%. At 4096 the
++ * flushes' memsets and the larger tables made boot 13% slower.
++ */
++#define CPU_TLB_DYN_MIN_BITS 10
+ #define CPU_TLB_DYN_MAX_BITS (32 - TARGET_PAGE_BITS)
+ #define CPU_TLB_DYN_DEFAULT_BITS 8
+ 
+diff --git a/cpu-common.c b/cpu-common.c
+index adb76b3..5f50ea6 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -403,6 +403,51 @@ bool cpu_breakpoint_test(CPUState *cpu, vaddr pc, int mask)
+     return false;
+ }
+ 
++/*
++ * vphone-linux: run @cpu's queued async work while the item at the head of its queue is
++ * non-exclusive and asynchronous (wi->free), from inside its execution loop (a TLB flush
++ * barrier's wait, cputlb.c). Answers false where an exclusive or synchronous (run_on_cpu)
++ * item waits at the head, which only the BQL-held loop exit runs.
++ */
++bool process_queued_cpu_work_nonexclusive(CPUState *cpu)
++{
++    struct qemu_work_item *wi;
++
++    /* Fast path: tlb_flush_on_src() polls this in a tight spin loop; avoid
++     * taking work_mutex when empty. */
++    if (QSIMPLEQ_EMPTY_ATOMIC(&cpu->work_list)) {
++        return true;
++    }
++
++    qemu_mutex_lock(&cpu->work_mutex);
++    while (!QSIMPLEQ_EMPTY(&cpu->work_list)) {
++        wi = QSIMPLEQ_FIRST(&cpu->work_list);
++        /*
++         * Defer exclusive items and synchronous run_on_cpu() (!wi->free) items
++         * to BQL-held process_queued_cpu_work() so synchronous callbacks and
++         * qemu_work_cond waiters never run without the BQL. No waiter sleeps on
++         * qemu_work_cond for wi->free async items, so no broadcast is needed.
++         */
++        if (wi->exclusive || !wi->free) {
++            qemu_mutex_unlock(&cpu->work_mutex);
++            return false;
++        }
++        QSIMPLEQ_REMOVE_HEAD(&cpu->work_list, node);
++        qemu_mutex_unlock(&cpu->work_mutex);
++        wi->func(cpu, wi->data);
++        g_free(wi);
++        qemu_mutex_lock(&cpu->work_mutex);
++    }
++    qemu_mutex_unlock(&cpu->work_mutex);
++    return true;
++}
++
++/* vphone-linux: whether a thread waits to start, or is in, an exclusive section. */
++bool cpu_exclusive_pending(void)
++{
++    return qatomic_read(&pending_cpus) != 0;
++}
++
+ /* Add a breakpoint.  */
+ int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
+                           CPUBreakpoint **breakpoint)
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 5b7c330..2c21bb2 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1120,6 +1120,8 @@ void free_queued_cpu_work(CPUState *cpu);
+  * @cpu: The CPU which work queue to process.
+  */
+ void process_queued_cpu_work(CPUState *cpu);
++bool process_queued_cpu_work_nonexclusive(CPUState *cpu);
++bool cpu_exclusive_pending(void);
+ 
+ /**
+  * cpu_exec_start:

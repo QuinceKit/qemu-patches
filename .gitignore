@@ -1,0 +1,6 @@
+/src/
+/src.new/
+/build/
+*.tar.xz
+*.part
+.omc/
